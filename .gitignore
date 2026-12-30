@@ -1,0 +1,13 @@
+__pycache__/
+.venv/
+*.dpapi
+*.raw
+*.bin
+*.elf
+*.log
+*.zip
+*.exe
+*.dll
+*.env
+qmk-build/
+.venv-win/

@@ -1,0 +1,150 @@
+diff --git a/keyboards/keychron/common/wireless/battery.h b/keyboards/keychron/common/wireless/battery.h
+--- a/keyboards/keychron/common/wireless/battery.h
++++ b/keyboards/keychron/common/wireless/battery.h
+@@ -55,6 +55,9 @@
+ void     battery_set_voltage(uint16_t value);
+ uint16_t battery_get_voltage(void);
+ uint8_t  battery_get_percentage(void);
++#ifdef V6_BATTERY_TELEMETRY
++bool battery_telemetry_sample_ready(void);
++#endif
+ bool     battery_is_empty(void);
+ bool     battery_is_critical_low(void);
+ bool     battery_power_on_sample(void);
+diff --git a/keyboards/keychron/common/wireless/battery.c b/keyboards/keychron/common/wireless/battery.c
+--- a/keyboards/keychron/common/wireless/battery.c
++++ b/keyboards/keychron/common/wireless/battery.c
+@@ -64,7 +64,19 @@
+ static uint8_t  bat_state;
+ static uint8_t  power_on_sample = 0;
+ 
++#ifdef V6_BATTERY_TELEMETRY
++static bool telemetry_sample_valid;
++static uint32_t telemetry_sample_time;
++
++bool battery_telemetry_sample_ready(void) {
++    return telemetry_sample_valid && timer_elapsed32(telemetry_sample_time) <= 10000;
++}
++#endif
++
+ void battery_init(void) {
++#ifdef V6_BATTERY_TELEMETRY
++    telemetry_sample_valid = false;
++#endif
+     bat_state = BAT_NOT_CHARGING;
+ #if defined(BAT_CHARGING_PIN)
+ #    if (BAT_CHARGING_LEVEL == 0)
+@@ -84,6 +96,9 @@
+ }
+ 
+ void battery_stop(void) {
++#ifdef V6_BATTERY_TELEMETRY
++    telemetry_sample_valid = false;
++#endif
+ #if (HAL_USE_ADC)
+ #    ifdef BAT_ADC_ENABLE_PIN
+     gpio_write_pin(BAT_ADC_ENABLE_PIN, 0);
+@@ -139,6 +154,10 @@
+ 
+ void battery_set_voltage(uint16_t value) {
+     voltage = value;
++#ifdef V6_BATTERY_TELEMETRY
++    telemetry_sample_valid = value >= 2500 && value <= 5000;
++    telemetry_sample_time = timer_read32();
++#endif
+ }
+ 
+ uint16_t battery_get_voltage(void) {
+diff --git a/keyboards/keychron/v6_max/ansi_encoder/config.h b/keyboards/keychron/v6_max/ansi_encoder/config.h
+--- a/keyboards/keychron/v6_max/ansi_encoder/config.h
++++ b/keyboards/keychron/v6_max/ansi_encoder/config.h
+@@ -31,3 +31,6 @@
+         { 97 }
+ 
+ #endif
++
++/* Passive V6 Max battery reports, ANSI variant only. */
++#define V6_BATTERY_TELEMETRY
+diff --git a/keyboards/keychron/v6_max/v6_battery_report.h b/keyboards/keychron/v6_max/v6_battery_report.h
+new file mode 100644
+--- /dev/null
++++ b/keyboards/keychron/v6_max/v6_battery_report.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++
++#define V6_BATTERY_REPORT_SIZE 32
++#define V6_BATTERY_INTERVAL_MS 30000u
++
++static inline bool v6_battery_report(uint8_t *report, uint8_t percent,
++                                     uint16_t millivolts, uint8_t charging) {
++    if (percent > 100 || millivolts < 2500 || millivolts > 5000 || charging > 2)
++        return false;
++    memset(report, 0, V6_BATTERY_REPORT_SIZE);
++    report[0] = 0xA4;
++    report[1] = 'V';
++    report[2] = '6';
++    report[3] = 'B';
++    report[4] = 1; // protocol version
++    report[5] = percent;
++    report[6] = (uint8_t)millivolts;
++    report[7] = (uint8_t)(millivolts >> 8);
++    report[8] = charging; // 0 on battery, 1 charging, 2 external power / not charging
++    report[9] = 4; // TRANSPORT_P2P4
++    report[10] = 0x60;
++    report[11] = 0x09; // V6 Max ANSI USB PID = 0x0960
++    return true;
++}
+diff --git a/keyboards/keychron/v6_max/v6_max.c b/keyboards/keychron/v6_max/v6_max.c
+--- a/keyboards/keychron/v6_max/v6_max.c
++++ b/keyboards/keychron/v6_max/v6_max.c
+@@ -15,6 +15,36 @@
+  */
+ 
+ #include "keychron.h"
++#if defined(V6_BATTERY_TELEMETRY) && defined(RAW_ENABLE) && defined(LK_WIRELESS_ENABLE)
++#    include "v6_battery_report.h"
++#    include "keychron_raw_hid.h"
++#    include "raw_hid.h"
++
++// Send only telemetry while an existing 2.4 GHz connection is active.
++// No new HID command handler, no polling/wake requests and no changes to LPM.
++static void v6_battery_telemetry_task(void) {
++    static bool sent_in_connection;
++    static uint32_t last_report;
++    if (get_transport() != TRANSPORT_P2P4 || wireless_get_state() != WT_CONNECTED) {
++        sent_in_connection = false;
++        return;
++    }
++    if (!battery_telemetry_sample_ready() || battery_is_critical_low()) return;
++    if (sent_in_connection && timer_elapsed32(last_report) < V6_BATTERY_INTERVAL_MS) return;
++
++    uint8_t charging = BAT_NOT_CHARGING;
++    if (usb_power_connected()) {
++        charging = gpio_read_pin(BAT_CHARGING_PIN) == BAT_CHARGING_LEVEL
++                       ? BAT_CHARGING : BAT_FULL_CHARGED;
++    }
++    uint8_t report[V6_BATTERY_REPORT_SIZE];
++    if (v6_battery_report(report, battery_get_percentage(), battery_get_voltage(), charging)) {
++        kc_raw_hid_send(RAW_HID_SRC_WIRELESS, report, sizeof(report));
++        last_report = timer_read32();
++        sent_in_connection = true;
++    }
++}
++#endif
+ 
+ #define POWER_ON_LED_DURATION 3000
+ static uint32_t power_on_indicator_timer;
+@@ -37,6 +67,9 @@
+ }
+ 
+ void keychron_task_kb(void) {
++#if defined(V6_BATTERY_TELEMETRY) && defined(RAW_ENABLE) && defined(LK_WIRELESS_ENABLE)
++    v6_battery_telemetry_task();
++#endif
+     if (power_on_indicator_timer) {
+         if (timer_elapsed32(power_on_indicator_timer) > POWER_ON_LED_DURATION) {
+             power_on_indicator_timer = 0;
